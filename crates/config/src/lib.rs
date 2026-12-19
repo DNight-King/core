@@ -1588,6 +1588,8 @@ pub enum WebhookFormat {
     Email,
     /// Prometheus Alertmanager `/api/v2/alerts` payload.
     Alertmanager,
+    /// CloudEvents 1.0 JSON envelope.
+    Cloudevents,
 }
 
 impl WebhookFormat {
@@ -1601,6 +1603,7 @@ impl WebhookFormat {
             WebhookFormat::Template => "template",
             WebhookFormat::Email => "email",
             WebhookFormat::Alertmanager => "alertmanager",
+            WebhookFormat::Cloudevents => "cloudevents",
         }
     }
 
@@ -1615,6 +1618,7 @@ impl WebhookFormat {
         WebhookFormat::Template,
         WebhookFormat::Email,
         WebhookFormat::Alertmanager,
+        WebhookFormat::Cloudevents,
     ];
 
     /// `txwatch, slack, discord, pagerduty, teams, template` — the accepted

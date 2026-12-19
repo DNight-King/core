@@ -11,6 +11,7 @@
 //!   one Adaptive Card.
 //! - `email`: an email gateway envelope with plain-text and HTML bodies.
 //! - `alertmanager`: a Prometheus Alertmanager v2 alert list.
+//! - `cloudevents`: a CloudEvents 1.0 JSON envelope (or batch array).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -148,11 +149,33 @@ pub fn render_body_with_content_type(
         ),
         WebhookFormat::Email => email(payload),
         WebhookFormat::Alertmanager => alertmanager(payload),
+        WebhookFormat::Cloudevents => cloudevent(payload),
     };
     Ok(RenderedBody {
         body: serde_json::to_string(&body)?,
         content_type: DEFAULT_CONTENT_TYPE.to_owned(),
     })
+}
+
+/// Renders a batch body. CloudEvents uses the specification's batch format:
+/// an array of independent event envelopes rather than a TxWatch wrapper.
+pub fn render_batch_body(
+    format: WebhookFormat,
+    payloads: &[AlertPayload],
+    routing_key: Option<&str>,
+) -> Result<String> {
+    if payloads.is_empty() {
+        return Err(anyhow!("cannot render an empty alert batch"));
+    }
+    let value = match format {
+        WebhookFormat::Cloudevents => Value::Array(payloads.iter().map(cloudevent).collect()),
+        WebhookFormat::Alertmanager => Value::Array(payloads.iter().map(alertmanager).flat_map(|v| {
+            v.as_array().cloned().unwrap_or_default()
+        }).collect()),
+        WebhookFormat::Txwatch => json!({ "alerts": payloads }),
+        _ => serde_json::from_str(&render_body(format, &payloads[0], routing_key, None)?)?,
+    };
+    Ok(serde_json::to_string(&value)?)
 }
 
 /// Renders an email gateway envelope. The gateway can use either body part;
@@ -222,6 +245,19 @@ fn alertmanager(payload: &AlertPayload) -> Value {
         alert["endsAt"] = Value::String(payload.timestamp_iso.clone());
     }
     Value::Array(vec![alert])
+}
+
+fn cloudevent(payload: &AlertPayload) -> Value {
+    json!({
+        "specversion": "1.0",
+        "id": payload.alert_id,
+        "source": payload.contract_id,
+        "type": payload.rule_type,
+        "subject": payload.label,
+        "time": payload.timestamp_iso,
+        "datacontenttype": "application/json",
+        "data": payload,
+    })
 }
 
 fn html_escape(value: &str) -> String {
