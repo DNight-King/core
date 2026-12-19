@@ -209,6 +209,14 @@ const OPTIONAL_TEMPLATE_FIELDS: &[&str] = &[
     "new_wasm_hash",
     "effective_webhook_url",
     "effective_webhook_secret",
+    // These fields are omitted by serde when an alert does not carry the
+    // corresponding enrichment, but remain part of AlertPayload's template
+    // contract. Keep them here so one template is valid for every rule type.
+    "amount_in_stroops",
+    "amount_out_stroops",
+    "observed_count",
+    "function_args",
+    "enrichment_incomplete",
 ];
 
 /// Validates a user-defined template at load time by rendering it against a
