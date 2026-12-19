@@ -16,7 +16,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::path::PathBuf;
+use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, span, warn, Level};
@@ -28,6 +30,86 @@ pub mod kyc_auth;
 pub use kyc_auth::verify_kyc_webhook;
 
 const MAX_ATTEMPTS: u32 = 3;
+
+const ALERT_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Clone)]
+struct AlertLog {
+    path: PathBuf,
+    lock: Arc<Mutex<()>>,
+}
+
+#[derive(Serialize)]
+struct AlertLogEntry<'a> {
+    #[serde(flatten)]
+    payload: &'a AlertPayload,
+    destination_index: usize,
+    format: &'a str,
+    delivered: bool,
+    error: Option<String>,
+}
+
+impl AlertLog {
+    fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into(), lock: Arc::new(Mutex::new(())) }
+    }
+
+    fn append(&self, payload: &AlertPayload, destination_index: usize, format: &str, result: &Result<DeliveryResult>) {
+        let Ok(_guard) = self.lock.lock() else { return };
+        let entry = AlertLogEntry {
+            payload,
+            destination_index,
+            format,
+            delivered: result.is_ok(),
+            error: result.as_ref().err().map(|error| {
+                let rendered = error.to_string();
+                payload
+                    .effective_webhook_secret
+                    .as_deref()
+                    .filter(|secret| !secret.is_empty())
+                    .map_or(rendered.clone(), |secret| rendered.replace(secret, "[REDACTED]"))
+            }),
+        };
+        let Ok(mut line) = serde_json::to_vec(&entry) else { return };
+        line.push(b'\n');
+        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        if size.saturating_add(line.len() as u64) > ALERT_LOG_MAX_BYTES {
+            let rotated = self.path.with_extension("jsonl.1");
+            let _ = std::fs::rename(&self.path, rotated);
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+            let _ = file.write_all(&line);
+        }
+    }
+}
+
+static ALERT_LOG: OnceLock<Mutex<Option<AlertLog>>> = OnceLock::new();
+
+/// Configure the local JSON-lines alert log. The file is opened per record so
+/// rotation and SIGHUP/reload naturally reopen it without retaining stale file
+/// descriptors.
+pub fn configure_alert_log(path: Option<&str>) {
+    let slot = ALERT_LOG.get_or_init(|| Mutex::new(None));
+    if let Ok(mut current) = slot.lock() {
+        *current = path.filter(|p| !p.trim().is_empty()).map(AlertLog::new);
+    }
+}
+
+pub fn record_alert_delivery(
+    payload: &AlertPayload,
+    destination_index: usize,
+    format: &str,
+    result: &Result<DeliveryResult>,
+) {
+    let Some(slot) = ALERT_LOG.get() else { return };
+    let Ok(current) = slot.lock() else { return };
+    if let Some(log) = current.as_ref() {
+        log.append(payload, destination_index, format, result);
+    }
+}
 
 /// Default `Content-Type` for webhook bodies.
 pub const DEFAULT_CONTENT_TYPE: &str = "application/json";
