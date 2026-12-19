@@ -16,8 +16,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, span, warn, Level};
 use txwatch_config::{WebhookDestination, WebhookHeaders};
@@ -28,6 +28,73 @@ pub mod kyc_auth;
 pub use kyc_auth::verify_kyc_webhook;
 
 const MAX_ATTEMPTS: u32 = 3;
+
+const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
+const DEFAULT_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Default)]
+struct CircuitState {
+    consecutive_failures: u32,
+    opened_until: Option<Instant>,
+    skipped: u64,
+}
+
+static CIRCUITS: OnceLock<Mutex<HashMap<String, CircuitState>>> = OnceLock::new();
+
+fn circuit_threshold() -> u32 {
+    std::env::var("TXWATCH_CIRCUIT_FAILURE_THRESHOLD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_CIRCUIT_FAILURE_THRESHOLD)
+}
+
+fn circuit_cooldown() -> Duration {
+    std::env::var("TXWATCH_CIRCUIT_COOLDOWN_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .filter(|v| !v.is_zero())
+        .unwrap_or(DEFAULT_CIRCUIT_COOLDOWN)
+}
+
+fn circuit_open(url: &str) -> bool {
+    let circuits = CIRCUITS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut circuits) = circuits.lock() else { return false };
+    let state = circuits.entry(url.to_owned()).or_default();
+    if let Some(until) = state.opened_until {
+        if until > Instant::now() {
+            state.skipped += 1;
+            return true;
+        }
+        // Probe once after the cooldown. A successful probe closes the
+        // circuit; a failed one re-opens it through circuit_failure.
+        state.opened_until = None;
+    }
+    false
+}
+
+fn circuit_success(url: &str) {
+    if let Some(circuits) = CIRCUITS.get() {
+        if let Ok(mut circuits) = circuits.lock() {
+            if let Some(state) = circuits.get_mut(url) {
+                state.consecutive_failures = 0;
+                state.opened_until = None;
+            }
+        }
+    }
+}
+
+fn circuit_failure(url: &str) {
+    let circuits = CIRCUITS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut circuits) = circuits.lock() else { return };
+    let state = circuits.entry(url.to_owned()).or_default();
+    state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+    if state.consecutive_failures >= circuit_threshold() {
+        state.opened_until = Some(Instant::now() + circuit_cooldown());
+        warn!(url, skipped = state.skipped, "destination circuit opened");
+    }
+}
 
 /// Default `Content-Type` for webhook bodies.
 pub const DEFAULT_CONTENT_TYPE: &str = "application/json";
@@ -630,11 +697,19 @@ pub async fn deliver_payload(
     let mut shutdown = Some(shutdown);
     let mut first_err: Option<anyhow::Error> = None;
     for destination in accepted {
+        if circuit_open(&destination.url) {
+            warn!(
+                url = %destination.url,
+                "destination circuit open; skipping alert"
+            );
+            continue;
+        }
         let rx = match shutdown.take() {
             Some(rx) => rx,
             None => oneshot::channel().1,
         };
         if let Err(e) = send_to_destination(client, destination, payload, rx).await {
+            circuit_failure(&destination.url);
             warn!(
                 contract = %payload.label,
                 rule     = %payload.rule_triggered,
@@ -645,6 +720,8 @@ pub async fn deliver_payload(
             if first_err.is_none() {
                 first_err = Some(e);
             }
+        } else {
+            circuit_success(&destination.url);
         }
     }
     match first_err {
