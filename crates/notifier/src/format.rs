@@ -9,6 +9,7 @@
 //!   is the alert's `alert_id`.
 //! - `teams`: a Microsoft Teams Incoming Webhook / Workflows message carrying
 //!   one Adaptive Card.
+//! - `email`: an email gateway envelope with plain-text and HTML bodies.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -144,11 +145,54 @@ pub fn render_body_with_content_type(
             payload,
             routing_key.ok_or_else(|| anyhow!("PagerDuty destinations need a routing_key"))?,
         ),
+        WebhookFormat::Email => email(payload),
     };
     Ok(RenderedBody {
         body: serde_json::to_string(&body)?,
         content_type: DEFAULT_CONTENT_TYPE.to_owned(),
     })
+}
+
+/// Renders an email gateway envelope. The gateway can use either body part;
+/// Message-ID and References are stable on `alert_id`, so a recovery threads
+/// with the incident that created it.
+fn email(payload: &AlertPayload) -> Value {
+    let subject = if payload.resolved {
+        format!("[TxWatch] RESOLVED: {}", payload.rule_triggered)
+    } else {
+        format!("[TxWatch] {}", payload.rule_triggered)
+    };
+    let text = format!(
+        "{}\nContract: {}\nNetwork: {}\nRule: {}\nAlert ID: {}\n{}",
+        subject,
+        payload.label,
+        payload.network,
+        payload.rule_type,
+        payload.alert_id,
+        payload.horizon_link
+    );
+    let html = format!(
+        "<h2>{}</h2><p><b>Contract:</b> {}<br><b>Network:</b> {}<br><b>Rule:</b> {}<br><b>Alert ID:</b> {}</p><p><a href=\"{}\">View in Horizon</a></p>",
+        html_escape(&subject),
+        html_escape(&payload.label),
+        html_escape(&payload.network),
+        html_escape(&payload.rule_type),
+        html_escape(&payload.alert_id),
+        html_escape(&payload.horizon_link)
+    );
+    let message_id = format!("<{}@txwatch>", payload.alert_id);
+    json!({
+        "subject": subject,
+        "text": text,
+        "html": html,
+        "message_id": message_id,
+        "references": message_id,
+        "digest": false
+    })
+}
+
+fn html_escape(value: &str) -> String {
+    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// Renders a user-defined body template. Every [`AlertPayload`] field is a

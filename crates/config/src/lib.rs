@@ -1584,6 +1584,8 @@ pub enum WebhookFormat {
     Teams,
     /// User-defined body rendered from `template` or `template_file`.
     Template,
+    /// Email envelope rendered as plain text and HTML.
+    Email,
 }
 
 impl WebhookFormat {
@@ -1595,6 +1597,7 @@ impl WebhookFormat {
             WebhookFormat::Pagerduty => "pagerduty",
             WebhookFormat::Teams => "teams",
             WebhookFormat::Template => "template",
+            WebhookFormat::Email => "email",
         }
     }
 
@@ -1607,6 +1610,7 @@ impl WebhookFormat {
         WebhookFormat::Pagerduty,
         WebhookFormat::Teams,
         WebhookFormat::Template,
+        WebhookFormat::Email,
     ];
 
     /// `txwatch, slack, discord, pagerduty, teams, template` — the accepted
@@ -1736,7 +1740,8 @@ fn is_header_value(value: &str) -> bool {
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookDestination {
-    /// http(s) URL the alert is POSTed to.
+    /// http(s) URL the alert is POSTed to. Email destinations may leave this
+    /// empty and provide `smtp_host` instead.
     pub url: String,
     /// Optional secret: sent as `X-TxWatch-Secret` and used for the
     /// `X-TxWatch-Signature` HMAC. Supports `${ENV_VAR}` interpolation.
@@ -1784,6 +1789,27 @@ pub struct WebhookDestination {
     /// Empty (default) delivers every rule type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_types: Vec<String>,
+    /// SMTP server and optional credentials used by email integrations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_password_file: Option<String>,
+    #[serde(default)]
+    pub smtp_tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_subject: Option<String>,
+    #[serde(default)]
+    pub email_digest: bool,
 }
 
 /// Reads and parses a PEM file, returning a short description of the problem
@@ -1842,6 +1868,16 @@ impl fmt::Debug for WebhookDestination {
             .field("ca_cert", &self.ca_cert)
             .field("min_severity", &self.min_severity)
             .field("rule_types", &self.rule_types)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("smtp_username", &self.smtp_username.as_ref().map(|_| REDACTED))
+            .field("smtp_password", &self.smtp_password.as_ref().map(|_| REDACTED))
+            .field("smtp_password_file", &self.smtp_password_file)
+            .field("smtp_tls", &self.smtp_tls)
+            .field("email_to", &self.email_to)
+            .field("email_from", &self.email_from)
+            .field("email_subject", &self.email_subject)
+            .field("email_digest", &self.email_digest)
             .finish()
     }
 }
@@ -1891,8 +1927,13 @@ impl WebhookDestination {
     /// secrets never appear in the messages.
     fn problems(&self, field: &dyn Fn(&str) -> String) -> Vec<String> {
         let mut problems = Vec::new();
-        if let Some(problem) = check_http_url(&self.url) {
+        if self.format != WebhookFormat::Email {
+            if let Some(problem) = check_http_url(&self.url) {
             problems.push(format!("{} {}", field("url"), problem));
+            }
+        } else if self.smtp_host.as_deref().is_none_or(str::is_empty) {
+            problems.push(format!("{} is required when format is \"email\"", field("smtp_host")));
+        }
         }
         for (name, value) in self.headers.iter() {
             if !is_header_name(name) {
@@ -3133,11 +3174,31 @@ impl AppConfig {
                     ("client_key", &mut destination.client_key),
                     ("ca_cert", &mut destination.ca_cert),
                     ("template_file", &mut destination.template_file),
+                    ("smtp_host", &mut destination.smtp_host),
+                    ("smtp_username", &mut destination.smtp_username),
+                    ("email_to", &mut destination.email_to),
+                    ("email_from", &mut destination.email_from),
+                    ("email_subject", &mut destination.email_subject),
                 ] {
                     if let Some(value) = value {
                         resolve_field(value, &field(name))?;
                         resolve_relative_path(base_dir, value);
                     }
+                }
+                if let Some(password) = &mut destination.smtp_password {
+                    resolve_field(password, &field("smtp_password"))?;
+                }
+                if let Some(path) = &mut destination.smtp_password_file {
+                    resolve_field(path, &field("smtp_password_file"))?;
+                    resolve_relative_path(base_dir, path);
+                    if destination.smtp_password.is_some() {
+                        bail!(
+                            "{} and {} are mutually exclusive",
+                            field("smtp_password"),
+                            field("smtp_password_file")
+                        );
+                    }
+                    destination.smtp_password = Some(read_secret_file(path, &field("smtp_password_file"))?);
                 }
                 if let Some(path) = &destination.template_file {
                     if destination.template.is_some() {
