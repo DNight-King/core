@@ -2099,11 +2099,12 @@ fn prune_cursors(path: &str, cfg: &AppConfig, dry_run: bool) -> Result<Vec<Strin
     let mut doc: StateDocument = if raw.trim().is_empty() {
         StateDocument::default()
     } else {
-        // Try new format first, then legacy flat cursor map
-        if let Ok(d) = serde_json::from_str::<StateDocument>(&raw) {
-            d
-        } else if let Ok(cursors) = serde_json::from_str::<std::collections::HashMap<String, String>>(&raw) {
+        // Try the legacy flat map first. StateDocument defaults make a flat
+        // cursor map deserialize successfully with empty cursor data.
+        if let Ok(cursors) = serde_json::from_str::<std::collections::HashMap<String, String>>(&raw) {
             StateDocument::from_cursors(cursors)
+        } else if let Ok(d) = serde_json::from_str::<StateDocument>(&raw) {
+            d
         } else {
             bail!("failed to parse state file '{}'", path.display());
         }
