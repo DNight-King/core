@@ -2863,11 +2863,7 @@ async fn check_horizon_contract(
     // #472: Horizon's `/accounts/{id}` routes reject `C…` contract addresses
     // with HTTP 400, so probe existence through Soroban RPC `getLedgerEntries`
     // using the contract instance ledger key instead.
-    let rpc_url = contract
-        .network
-        .soroban_rpc_url()
-        .map(str::to_owned)
-        .or_else(|| contract.soroban_rpc_url.clone());
+    let rpc_url = contract.effective_soroban_rpc_url().map(str::to_owned);
     let Some(rpc_url) = rpc_url else {
         return HorizonCheck {
             contract: contract.label.clone(),
@@ -2916,15 +2912,18 @@ async fn check_horizon_contract(
                     (
                         true,
                         "found",
-                        format!("{} exists on {}", contract.label, contract.network),
+                        format!(
+                            "{} exists on {} via {}",
+                            contract.label, contract.network, rpc_url
+                        ),
                     )
                 } else {
                     (
                         false,
                         "not found",
                         format!(
-                            "{} not found on {}",
-                            contract.contract_id, contract.network
+                            "{} not found on {} via {}",
+                            contract.contract_id, contract.network, rpc_url
                         ),
                     )
                 }
