@@ -444,6 +444,22 @@ restrict it to the owner (e.g. `chmod 600`).
 | `discord`   | [Discord webhook](https://discord.com/developers/docs/resources/webhook) | `content` plus one embed (title = rule, linked to the explorer; fields for contract, transaction, amount, fee, functions, Horizon). Mentions are disabled, so a label can never ping `@everyone`. Red for `TransactionFailed` / `AdminFunctionCalled`, blue otherwise; green with a "✅ Resolved" title for recovery alerts. |
 | `pagerduty` | [PagerDuty Events API v2](https://developer.pagerduty.com/docs/events-api-v2/trigger-events/) (`https://events.pagerduty.com/v2/enqueue`) | A `trigger` event with the destination's `routing_key` and `dedup_key` = the alert's `alert_id`, so redelivering the same alert updates one incident instead of opening a new one. Severity: `error` for `TransactionFailed`, `critical` for `AdminFunctionCalled`, `warning` otherwise. `payload.summary` is truncated to PagerDuty's 1024-character limit (with a trailing `…`), and `source` and `custom_details` are capped in size. `payload.custom_details` carries the alert context: `alert_id`, `rule_type`, `severity`, `source_account`, `fee_account`, `memo`, `ledger`, `matched_events`, `suppressed_count`, `observed_count`, `resolved`, `enrichment_incomplete`, plus rule, label, network, transaction hash, links, amount, fee and function names; fields whose value is `null` are omitted. |
 | `email` | SMTP gateway | Emits plain-text and HTML body parts plus stable `Message-ID`/`References` values based on `alert_id`; set `smtp_host`, `email_to`, and optional credentials. `email_digest = true` lets a gateway aggregate batch deliveries. |
+| `alertmanager` | Prometheus Alertmanager (`/api/v2/alerts`) | Emits the v2 alert list with `label`, `network`, `rule_type` and `severity` labels. Recovery alerts set `endsAt` to their timestamp. |
+
+For example, route TxWatch alerts by severity in Alertmanager:
+
+```yaml
+route:
+  receiver: txwatch-default
+  routes:
+    - matchers: [severity="critical"]
+      receiver: txwatch-critical
+receivers:
+  - name: txwatch-default
+    webhook_configs: [{url: http://example.invalid/notifications}]
+  - name: txwatch-critical
+    webhook_configs: [{url: http://example.invalid/pager}]
+```
 | `teams`     | [Microsoft Teams](https://learn.microsoft.com/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook) Incoming Webhook or Workflows "When a Teams webhook request is received" | A `message` with one [Adaptive Card](https://adaptivecards.io) (v1.4): a headline coloured by severity (green when resolved), a fact set with contract, transaction, the same details as Slack and time, plus *Explorer* and *Horizon* buttons. Batched delivery sends one card listing every alert. |
 | `template`  | Any HTTP endpoint | The destination's `template` (or the contents of `template_file`), rendered with [minijinja](https://docs.rs/minijinja). The request `Content-Type` is the destination's `content_type` (default `application/json`). See [Body templates](#body-templates). |
 

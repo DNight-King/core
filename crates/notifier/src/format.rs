@@ -10,6 +10,7 @@
 //! - `teams`: a Microsoft Teams Incoming Webhook / Workflows message carrying
 //!   one Adaptive Card.
 //! - `email`: an email gateway envelope with plain-text and HTML bodies.
+//! - `alertmanager`: a Prometheus Alertmanager v2 alert list.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -146,6 +147,7 @@ pub fn render_body_with_content_type(
             routing_key.ok_or_else(|| anyhow!("PagerDuty destinations need a routing_key"))?,
         ),
         WebhookFormat::Email => email(payload),
+        WebhookFormat::Alertmanager => alertmanager(payload),
     };
     Ok(RenderedBody {
         body: serde_json::to_string(&body)?,
@@ -189,6 +191,37 @@ fn email(payload: &AlertPayload) -> Value {
         "references": message_id,
         "digest": false
     })
+}
+
+/// Maps one alert to Alertmanager's v2 list format. Alert labels are kept
+/// stable and searchable; the remaining context is carried as annotations.
+fn alertmanager(payload: &AlertPayload) -> Value {
+    let mut labels = serde_json::Map::new();
+    labels.insert("alertname".into(), Value::String(payload.rule_type.clone()));
+    labels.insert("contract".into(), Value::String(payload.contract_id.clone()));
+    labels.insert("label".into(), Value::String(payload.label.clone()));
+    labels.insert("network".into(), Value::String(payload.network.clone()));
+    if let Some(severity) = &payload.severity {
+        labels.insert("severity".into(), Value::String(severity.to_string()));
+    }
+    let mut annotations = serde_json::Map::new();
+    annotations.insert("summary".into(), Value::String(payload.rule_triggered.clone()));
+    annotations.insert("description".into(), Value::String(format!(
+        "TxWatch alert {} for {} ({})",
+        payload.alert_id, payload.label, payload.network
+    )));
+    annotations.insert("alert_id".into(), Value::String(payload.alert_id.clone()));
+    annotations.insert("transaction_hash".into(), Value::String(payload.transaction_hash.clone()));
+    annotations.insert("horizon_link".into(), Value::String(payload.horizon_link.clone()));
+    let mut alert = json!({
+        "labels": labels,
+        "annotations": annotations,
+        "startsAt": payload.timestamp_iso,
+    });
+    if payload.resolved {
+        alert["endsAt"] = Value::String(payload.timestamp_iso.clone());
+    }
+    Value::Array(vec![alert])
 }
 
 fn html_escape(value: &str) -> String {
