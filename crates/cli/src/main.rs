@@ -2975,14 +2975,15 @@ async fn check_horizon_contract(
 /// entry, as expected by Soroban RPC `getLedgerEntries`.
 fn contract_instance_ledger_key(contract_id: &str) -> String {
     use base64::Engine;
-    // LedgerKey::ContractData discriminant is 6; the contract instance is the
-    // ContractData entry with key `ScVal::LedgerKeyContractInstance` (type 20).
+    // XDR enums are int32 values, not single bytes. LedgerKey::ContractData is
+    // discriminant 6, SCAddress::Contract is 1, and
+    // ScVal::LedgerKeyContractInstance is 18.
     let mut bytes = Vec::new();
-    bytes.push(6u8); // LedgerKey::ContractData
-    bytes.push(0u8); // SCAddress::Contract
+    bytes.extend_from_slice(&6i32.to_be_bytes()); // LedgerKey::ContractData
+    bytes.extend_from_slice(&1i32.to_be_bytes()); // SCAddress::Contract
     bytes.extend_from_slice(&strkey_to_raw(contract_id));
-    bytes.push(20u8); // ScVal::LedgerKeyContractInstance
-    bytes.push(1u8); // ContractDataDurability::Persistent
+    bytes.extend_from_slice(&18i32.to_be_bytes()); // ScVal::LedgerKeyContractInstance
+    bytes.extend_from_slice(&1i32.to_be_bytes()); // ContractDataDurability::Persistent
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
