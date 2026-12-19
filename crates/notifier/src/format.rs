@@ -1041,11 +1041,20 @@ pub fn pagerduty(p: &AlertPayload, routing_key: &str) -> Value {
         "routing_key": routing_key,
         "event_action": "trigger",
         "dedup_key": p.alert_id,
+        "client": "TxWatch",
+        "client_url": p.explorer_link,
+        "links": [
+            { "href": p.explorer_link, "text": "View transaction" },
+            { "href": p.horizon_link, "text": "Horizon" },
+        ],
         "payload": {
             "summary": truncate(&headline(p), PAGERDUTY_SUMMARY_MAX),
             "source": truncate(&p.contract_id, PAGERDUTY_SOURCE_MAX),
             "severity": pagerduty_severity(p),
             "timestamp": p.timestamp_iso,
+            "component": p.label,
+            "group": p.network,
+            "class": p.rule_type,
             "custom_details": custom_details,
         },
     })
