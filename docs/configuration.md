@@ -461,6 +461,13 @@ receivers:
   - name: txwatch-critical
     webhook_configs: [{url: http://example.invalid/pager}]
 ```
+
+Queue sinks use the same `Sink` contract as webhook delivery. The optional
+`txwatch-notifier/nats` feature provides `NatsJetStreamSink` for a NATS HTTP
+gateway; it publishes JSON with `Nats-Msg-Id: <alert_id>`. Delivery is
+at-least-once, while JetStream's duplicate window makes retries for the same
+alert idempotent. Consumers should still deduplicate by `alert_id` outside
+that window.
 | `teams`     | [Microsoft Teams](https://learn.microsoft.com/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook) Incoming Webhook or Workflows "When a Teams webhook request is received" | A `message` with one [Adaptive Card](https://adaptivecards.io) (v1.4): a headline coloured by severity (green when resolved), a fact set with contract, transaction, the same details as Slack and time, plus *Explorer* and *Horizon* buttons. Batched delivery sends one card listing every alert. |
 | `template`  | Any HTTP endpoint | The destination's `template` (or the contents of `template_file`), rendered with [minijinja](https://docs.rs/minijinja). The request `Content-Type` is the destination's `content_type` (default `application/json`). See [Body templates](#body-templates). |
 

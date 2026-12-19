@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use futures::future::BoxFuture;
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, span, warn, Level};
 use txwatch_config::{WebhookDestination, WebhookHeaders};
@@ -39,6 +40,68 @@ pub struct DeliveryResult {
     pub attempts: u32,
     /// HTTP status code of the successful response.
     pub final_status: u16,
+}
+
+/// A durable alert destination. Webhooks implement the same contract as
+/// queue-backed sinks, allowing callers to select delivery without changing
+/// alert production.
+pub trait Sink: Send + Sync {
+    fn send<'a>(&'a self, payload: &'a AlertPayload) -> BoxFuture<'a, Result<DeliveryResult>>;
+}
+
+/// Sink adapter around the existing HTTP webhook delivery path.
+#[derive(Clone)]
+pub struct WebhookSink {
+    client: Client,
+    destination: WebhookDestination,
+}
+
+impl WebhookSink {
+    pub fn new(client: Client, destination: WebhookDestination) -> Self {
+        Self { client, destination }
+    }
+}
+
+impl Sink for WebhookSink {
+    fn send<'a>(&'a self, payload: &'a AlertPayload) -> BoxFuture<'a, Result<DeliveryResult>> {
+        Box::pin(send_to_destination_simple(&self.client, &self.destination, payload))
+    }
+}
+
+/// NATS JetStream sink using the server's HTTP gateway. `Nats-Msg-Id` is set
+/// to `alert_id`, allowing JetStream's duplicate window to deduplicate retries.
+#[cfg(feature = "nats")]
+#[derive(Clone)]
+pub struct NatsJetStreamSink {
+    client: Client,
+    publish_url: String,
+}
+
+#[cfg(feature = "nats")]
+impl NatsJetStreamSink {
+    pub fn new(client: Client, publish_url: impl Into<String>) -> Self {
+        Self { client, publish_url: publish_url.into() }
+    }
+}
+
+#[cfg(feature = "nats")]
+impl Sink for NatsJetStreamSink {
+    fn send<'a>(&'a self, payload: &'a AlertPayload) -> BoxFuture<'a, Result<DeliveryResult>> {
+        Box::pin(async move {
+            let response = self.client
+                .post(&self.publish_url)
+                .header("Nats-Msg-Id", &payload.alert_id)
+                .json(payload)
+                .send()
+                .await
+                .map_err(|e| anyhow!("NATS publish failed: {}", e))?;
+            let status = response.status().as_u16();
+            if !response.status().is_success() {
+                return Err(anyhow!("NATS publish failed with HTTP status {}", status));
+            }
+            Ok(DeliveryResult { attempts: 1, final_status: status })
+        })
+    }
 }
 
 /// Build a shared HTTP client with sensible defaults.
