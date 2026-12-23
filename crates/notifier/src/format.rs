@@ -9,6 +9,9 @@
 //!   is the alert's `alert_id`.
 //! - `teams`: a Microsoft Teams Incoming Webhook / Workflows message carrying
 //!   one Adaptive Card.
+//! - `email`: an email gateway envelope with plain-text and HTML bodies.
+//! - `alertmanager`: a Prometheus Alertmanager v2 alert list.
+//! - `cloudevents`: a CloudEvents 1.0 JSON envelope (or batch array).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -143,15 +146,139 @@ pub fn render_body_with_content_type(
         WebhookFormat::Slack => slack(payload),
         WebhookFormat::Discord => discord(payload),
         WebhookFormat::Teams => teams(payload),
+        WebhookFormat::Opsgenie => opsgenie(payload),
         WebhookFormat::Pagerduty => pagerduty(
             payload,
             routing_key.ok_or_else(|| anyhow!("PagerDuty destinations need a routing_key"))?,
         ),
+        WebhookFormat::Email => email(payload),
+        WebhookFormat::Alertmanager => alertmanager(payload),
+        WebhookFormat::Cloudevents => cloudevent(payload),
     };
     Ok(RenderedBody {
         body: serde_json::to_string(&body)?,
         content_type: DEFAULT_CONTENT_TYPE.to_owned(),
     })
+}
+
+/// Renders a batch body. CloudEvents uses the specification's batch format:
+/// an array of independent event envelopes rather than a TxWatch wrapper.
+pub fn render_batch_body(
+    format: WebhookFormat,
+    payloads: &[AlertPayload],
+    routing_key: Option<&str>,
+) -> Result<String> {
+    if payloads.is_empty() {
+        return Err(anyhow!("cannot render an empty alert batch"));
+    }
+    let value = match format {
+        WebhookFormat::Cloudevents => Value::Array(payloads.iter().map(cloudevent).collect()),
+        WebhookFormat::Alertmanager => Value::Array(payloads.iter().map(alertmanager).flat_map(|v| {
+            v.as_array().cloned().unwrap_or_default()
+        }).collect()),
+        WebhookFormat::Txwatch => json!({ "alerts": payloads }),
+        _ => serde_json::from_str(&render_body(format, &payloads[0], routing_key, None)?)?,
+    };
+    Ok(serde_json::to_string(&value)?)
+}
+
+/// Renders an email gateway envelope. The gateway can use either body part;
+/// Message-ID and References are stable on `alert_id`, so a recovery threads
+/// with the incident that created it.
+fn email(payload: &AlertPayload) -> Value {
+    let subject = if payload.resolved {
+        format!("[TxWatch] RESOLVED: {}", payload.rule_triggered)
+    } else {
+        format!("[TxWatch] {}", payload.rule_triggered)
+    };
+    let text = format!(
+        "{}\nContract: {}\nNetwork: {}\nRule: {}\nAlert ID: {}\n{}",
+        subject,
+        payload.label,
+        payload.network,
+        payload.rule_type,
+        payload.alert_id,
+        payload.horizon_link
+    );
+    let html = format!(
+        "<h2>{}</h2><p><b>Contract:</b> {}<br><b>Network:</b> {}<br><b>Rule:</b> {}<br><b>Alert ID:</b> {}</p><p><a href=\"{}\">View in Horizon</a></p>",
+        html_escape(&subject),
+        html_escape(&payload.label),
+        html_escape(&payload.network),
+        html_escape(&payload.rule_type),
+        html_escape(&payload.alert_id),
+        html_escape(&payload.horizon_link)
+    );
+    let message_id = format!("<{}@txwatch>", payload.alert_id);
+    json!({
+        "subject": subject,
+        "text": text,
+        "html": html,
+        "message_id": message_id,
+        "references": message_id,
+        "digest": false
+    })
+}
+
+/// Maps one alert to Alertmanager's v2 list format. Alert labels are kept
+/// stable and searchable; the remaining context is carried as annotations.
+fn alertmanager(payload: &AlertPayload) -> Value {
+    let mut labels = serde_json::Map::new();
+    labels.insert("alertname".into(), Value::String(payload.rule_type.clone()));
+    labels.insert("contract".into(), Value::String(payload.contract_id.clone()));
+    labels.insert("label".into(), Value::String(payload.label.clone()));
+    labels.insert("network".into(), Value::String(payload.network.clone()));
+    if let Some(severity) = &payload.severity {
+        labels.insert("severity".into(), Value::String(severity.to_string()));
+    }
+    let mut annotations = serde_json::Map::new();
+    annotations.insert("summary".into(), Value::String(payload.rule_triggered.clone()));
+    annotations.insert("description".into(), Value::String(format!(
+        "TxWatch alert {} for {} ({})",
+        payload.alert_id, payload.label, payload.network
+    )));
+    annotations.insert("alert_id".into(), Value::String(payload.alert_id.clone()));
+    annotations.insert("transaction_hash".into(), Value::String(payload.transaction_hash.clone()));
+    annotations.insert("horizon_link".into(), Value::String(payload.horizon_link.clone()));
+    let mut alert = json!({
+        "labels": labels,
+        "annotations": annotations,
+        "startsAt": payload.timestamp_iso,
+    });
+    if payload.resolved {
+        alert["endsAt"] = Value::String(payload.timestamp_iso.clone());
+    }
+    Value::Array(vec![alert])
+}
+
+fn cloudevent(payload: &AlertPayload) -> Value {
+    json!({
+        "specversion": "1.0",
+        "id": payload.alert_id,
+        "source": payload.contract_id,
+        "type": payload.rule_type,
+        "subject": payload.label,
+        "time": payload.timestamp_iso,
+        "datacontenttype": "application/json",
+        "data": payload,
+    })
+}
+
+fn html_escape(value: &str) -> String {
+    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+fn opsgenie(payload: &AlertPayload) -> Value {
+    let priority = match payload.severity.as_deref().unwrap_or("info").to_ascii_lowercase().as_str() {
+        "critical" | "high" => "P1",
+        "warning" | "medium" => "P2",
+        "low" => "P3",
+        _ => "P4",
+    };
+    if payload.resolved {
+        json!({ "action": "close", "alias": payload.alert_id })
+    } else {
+        json!({ "message": payload.rule_triggered, "alias": payload.alert_id,
+            "description": payload.label, "priority": priority, "details": payload })
+    }
 }
 
 /// Renders a user-defined body template. Every [`AlertPayload`] field is a
