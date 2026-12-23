@@ -2634,6 +2634,9 @@ fn webhook_format_names() -> Vec<&'static str> {
         WebhookFormat::Pagerduty,
         WebhookFormat::Teams,
         WebhookFormat::Template,
+        WebhookFormat::Email,
+        WebhookFormat::Alertmanager,
+        WebhookFormat::Cloudevents,
     ]
     .into_iter()
     .map(|format| format.as_str())
