@@ -2570,6 +2570,10 @@ pub struct AppConfig {
     /// against the directory of the config file.
     #[serde(default)]
     pub cursor_file: Option<String>,
+    /// Optional JSON Lines file receiving one record for each alert delivery.
+    /// Relative paths resolve against the directory of the config file.
+    #[serde(default)]
+    pub alert_log: Option<String>,
     /// Maximum number of idle connections per host in the HTTP connection pool.
     /// Lower values reduce memory usage; higher values improve throughput for many contracts.
     /// Must be 1–100. Default: 10.
@@ -2657,6 +2661,7 @@ impl Default for AppConfig {
             poll_jitter_percent: default_poll_jitter_percent(),
             contracts: Vec::new(),
             cursor_file: None,
+            alert_log: None,
             http_pool_max_idle_per_host: DEFAULT_HTTP_POOL_MAX_IDLE_PER_HOST,
             http_tcp_keepalive_secs: DEFAULT_HTTP_TCP_KEEPALIVE_SECS,
             http_connection_verbose: None,
@@ -3091,6 +3096,10 @@ impl AppConfig {
                     old.display()
                 );
             }
+        }
+        if let Some(alert_log) = &mut self.alert_log {
+            resolve_field(alert_log, "alert_log")?;
+            resolve_relative_path(&root_dir, alert_log);
         }
         for (i, contract) in self.contracts.iter_mut().enumerate() {
             let field = |name: &str| format!("contracts[{}].{}", i, name);

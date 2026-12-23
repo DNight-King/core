@@ -415,6 +415,7 @@ pub async fn run_with_reload(
     mut shutdown: watch::Receiver<bool>,
     mut reload: mpsc::Receiver<AppConfig>,
 ) -> Result<()> {
+    txwatch_notifier::configure_alert_log(cfg.alert_log.as_deref());
     // `build_poll_client` applies `http_tcp_keepalive_secs` itself.
     let client = build_poll_client(&cfg)?;
     // Issue #279 / #441: take an exclusive OS lock on `<state path>.lock` so a
@@ -735,6 +736,7 @@ pub async fn run_with_reload(
             "configuration reloaded"
         );
         cfg = new_cfg;
+        txwatch_notifier::configure_alert_log(cfg.alert_log.as_deref());
     }
 
     // Issue #645: stop the heartbeat task alongside the polling loop.
@@ -2229,6 +2231,9 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                 observe_alert_latency(&contract.label, "txwatch", alert);
             }
         }
+        for alert in chunk {
+            txwatch_notifier::record_alert_delivery(alert, 0, "txwatch", &delivery);
+        }
         if let Err(e) = delivery {
             error!(contract = %contract.label, alerts = chunk.len(), error = %e,
                 "batched webhook delivery failed");
@@ -2355,30 +2360,6 @@ async fn deliver_to_all(
     payload: &txwatch_rules::AlertPayload,
     latency: LatencyRecording,
 ) -> u64 {
-    let deliveries = destinations
-        .iter()
-        .enumerate()
-        .map(|(index, destination)| async move {
-            let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-            #[cfg(feature = "metrics")]
-            let started = std::time::Instant::now();
-            let delivery = send_to_destination(client, destination, payload, shutdown_rx).await;
-            #[cfg(feature = "metrics")]
-            metrics::record_webhook_delivery(
-                &contract.label,
-                &destination.format.to_string(),
-                &index.to_string(),
-                delivery.is_ok(),
-                started.elapsed().as_secs_f64(),
-            );
-            #[cfg(feature = "metrics")]
-            if delivery.is_ok() && latency == LatencyRecording::On {
-                observe_alert_latency(&contract.label, &destination.format.to_string(), payload);
-            }
-            #[cfg(not(feature = "metrics"))]
-            let _ = (index, latency);
-            (destination, delivery)
-        });
     let deliveries = destinations.iter().map(|(index, destination)| async move {
         let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         #[cfg(feature = "metrics")]
@@ -2398,7 +2379,16 @@ async fn deliver_to_all(
     });
 
     let mut failures = 0;
-    for (destination, delivery) in futures::future::join_all(deliveries).await {
+    for ((index, destination), delivery) in destinations
+        .iter()
+        .zip(futures::future::join_all(deliveries).await)
+    {
+        txwatch_notifier::record_alert_delivery(
+            payload,
+            *index,
+            &destination.format.to_string(),
+            &delivery,
+        );
         if let Err(e) = delivery {
             error!(contract = %contract.label, rule = %payload.rule_triggered,
                 tx = %payload.transaction_hash, url = %destination.url,
