@@ -1227,7 +1227,16 @@ fn build_poll_client(cfg: &AppConfig) -> Result<Client> {
     let keepalive =
         (cfg.http_tcp_keepalive_secs > 0).then(|| Duration::from_secs(cfg.http_tcp_keepalive_secs));
 
-    Client::builder()
+    let mut builder = Client::builder();
+    if let Some(proxy) = &cfg.proxy {
+        let mut configured = reqwest::Proxy::all(proxy)
+            .context("invalid configured HTTP proxy")?;
+        if let Some(no_proxy) = &cfg.no_proxy {
+            configured = configured.no_proxy(no_proxy);
+        }
+        builder = builder.proxy(configured);
+    }
+    builder
         .timeout(Duration::from_secs(15))
         .pool_max_idle_per_host(cfg.http_pool_max_idle_per_host)
         .tcp_keepalive(keepalive)
