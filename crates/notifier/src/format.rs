@@ -143,6 +143,7 @@ pub fn render_body_with_content_type(
         WebhookFormat::Slack => slack(payload),
         WebhookFormat::Discord => discord(payload),
         WebhookFormat::Teams => teams(payload),
+        WebhookFormat::Opsgenie => opsgenie(payload),
         WebhookFormat::Pagerduty => pagerduty(
             payload,
             routing_key.ok_or_else(|| anyhow!("PagerDuty destinations need a routing_key"))?,
@@ -262,6 +263,19 @@ fn cloudevent(payload: &AlertPayload) -> Value {
 
 fn html_escape(value: &str) -> String {
     value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+fn opsgenie(payload: &AlertPayload) -> Value {
+    let priority = match payload.severity.as_deref().unwrap_or("info").to_ascii_lowercase().as_str() {
+        "critical" | "high" => "P1",
+        "warning" | "medium" => "P2",
+        "low" => "P3",
+        _ => "P4",
+    };
+    if payload.resolved {
+        json!({ "action": "close", "alias": payload.alert_id })
+    } else {
+        json!({ "message": payload.rule_triggered, "alias": payload.alert_id,
+            "description": payload.label, "priority": priority, "details": payload })
+    }
 }
 
 /// Renders a user-defined body template. Every [`AlertPayload`] field is a

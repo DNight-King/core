@@ -1582,6 +1582,8 @@ pub enum WebhookFormat {
     Pagerduty,
     /// Microsoft Teams Incoming Webhook / Workflows message with an Adaptive Card.
     Teams,
+    /// Opsgenie Alert API v2.
+    Opsgenie,
     /// User-defined body rendered from `template` or `template_file`.
     Template,
     /// Email envelope rendered as plain text and HTML.
@@ -1600,6 +1602,7 @@ impl WebhookFormat {
             WebhookFormat::Discord => "discord",
             WebhookFormat::Pagerduty => "pagerduty",
             WebhookFormat::Teams => "teams",
+            WebhookFormat::Opsgenie => "opsgenie",
             WebhookFormat::Template => "template",
             WebhookFormat::Email => "email",
             WebhookFormat::Alertmanager => "alertmanager",
@@ -1615,6 +1618,7 @@ impl WebhookFormat {
         WebhookFormat::Discord,
         WebhookFormat::Pagerduty,
         WebhookFormat::Teams,
+        WebhookFormat::Opsgenie,
         WebhookFormat::Template,
         WebhookFormat::Email,
         WebhookFormat::Alertmanager,
@@ -1758,6 +1762,18 @@ pub struct WebhookDestination {
     /// Body shape: `txwatch` (default), `slack`, `discord`, `pagerduty` or `template`.
     #[serde(default)]
     pub format: WebhookFormat,
+    /// Maximum delivery rate for this destination, in requests per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_second: Option<u32>,
+    /// Explicit HTTP proxy for this destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Comma-separated hosts that bypass `proxy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_proxy: Option<String>,
+    /// Optional body compression. Currently supported: `gzip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
     /// Extra HTTP headers. Values support `${ENV_VAR}` interpolation.
     #[serde(default, skip_serializing_if = "WebhookHeaders::is_empty")]
     pub headers: WebhookHeaders,
@@ -1765,6 +1781,9 @@ pub struct WebhookDestination {
     /// Supports `${ENV_VAR}` interpolation.
     #[serde(default)]
     pub routing_key: Option<String>,
+    /// Opsgenie integration API key. Supports `${ENV_VAR}` interpolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
     /// Body template for `format = "template"` (minijinja syntax; values are
     /// JSON-escaped). Mutually exclusive with `template_file`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1997,6 +2016,12 @@ impl WebhookDestination {
             )),
             _ => {}
         }
+        let has_api_key = self.api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+        match (self.format, has_api_key) {
+            (WebhookFormat::Opsgenie, false) => problems.push(format!("{} is required when format is \"opsgenie\"", field("api_key"))),
+            (format, true) if format != WebhookFormat::Opsgenie => problems.push(format!("{} is only used when format is \"opsgenie\"", field("api_key"))),
+            _ => {}
+        }
         match (self.format, &self.template) {
             (WebhookFormat::Template, None) => problems.push(format!(
                 "{} or {} is required when format is \"template\"",
@@ -2069,6 +2094,14 @@ impl WebhookDestination {
                 "{} may not contain empty entries",
                 field("rule_types")
             ));
+        }
+        if self.max_per_second == Some(0) {
+            problems.push(format!("{} must be greater than zero", field("max_per_second")));
+        }
+        if let Some(compression) = &self.compression {
+            if !compression.eq_ignore_ascii_case("gzip") {
+                problems.push(format!("{} must be \"gzip\" when set", field("compression")));
+            }
         }
         problems
     }
@@ -2619,6 +2652,10 @@ pub struct AppConfig {
     /// against the directory of the config file.
     #[serde(default)]
     pub cursor_file: Option<String>,
+    /// Optional JSON Lines file receiving one record for each alert delivery.
+    /// Relative paths resolve against the directory of the config file.
+    #[serde(default)]
+    pub alert_log: Option<String>,
     /// Maximum number of idle connections per host in the HTTP connection pool.
     /// Lower values reduce memory usage; higher values improve throughput for many contracts.
     /// Must be 1–100. Default: 10.
@@ -2634,6 +2671,12 @@ pub struct AppConfig {
     /// Default: false.
     #[serde(default)]
     pub http_connection_verbose: Option<bool>,
+    /// Explicit proxy for Horizon and RPC requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Comma-separated hosts that bypass `proxy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_proxy: Option<String>,
     /// Maximum number of `[[contracts]]` entries (1–10000). Default: 100.
     /// Raise it only when the Horizon instance (typically your own) can take
     /// the extra polling load.
@@ -2706,9 +2749,12 @@ impl Default for AppConfig {
             poll_jitter_percent: default_poll_jitter_percent(),
             contracts: Vec::new(),
             cursor_file: None,
+            alert_log: None,
             http_pool_max_idle_per_host: DEFAULT_HTTP_POOL_MAX_IDLE_PER_HOST,
             http_tcp_keepalive_secs: DEFAULT_HTTP_TCP_KEEPALIVE_SECS,
             http_connection_verbose: None,
+            proxy: None,
+            no_proxy: None,
             max_contracts: None,
             max_pages_per_cycle: None,
             concurrency: None,
@@ -3140,6 +3186,10 @@ impl AppConfig {
                     old.display()
                 );
             }
+        }
+        if let Some(alert_log) = &mut self.alert_log {
+            resolve_field(alert_log, "alert_log")?;
+            resolve_relative_path(&root_dir, alert_log);
         }
         for (i, contract) in self.contracts.iter_mut().enumerate() {
             let field = |name: &str| format!("contracts[{}].{}", i, name);

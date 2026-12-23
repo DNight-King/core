@@ -15,8 +15,11 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::path::PathBuf;
+use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures::future::BoxFuture;
 use tokio::sync::oneshot;
@@ -29,6 +32,103 @@ pub mod kyc_auth;
 pub use kyc_auth::verify_kyc_webhook;
 
 const MAX_ATTEMPTS: u32 = 3;
+static DESTINATION_RATE_LIMITS: std::sync::OnceLock<Mutex<HashMap<String, std::time::Instant>>> =
+    std::sync::OnceLock::new();
+
+async fn throttle_destination(destination: &WebhookDestination) {
+    let Some(rate) = destination.max_per_second.filter(|rate| *rate > 0) else { return };
+    let interval = Duration::from_secs_f64(1.0 / rate as f64);
+    let limits = DESTINATION_RATE_LIMITS.get_or_init(|| Mutex::new(HashMap::new()));
+    let wait = {
+        let mut guard = limits.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = std::time::Instant::now();
+        let next = guard.get(&destination.url).copied().unwrap_or(now);
+        let wait = next.saturating_duration_since(now);
+        guard.insert(destination.url.clone(), next.max(now) + interval);
+        wait
+    };
+    if !wait.is_zero() { tokio::time::sleep(wait).await; }
+}
+
+const ALERT_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Clone)]
+struct AlertLog {
+    path: PathBuf,
+    lock: Arc<Mutex<()>>,
+}
+
+#[derive(Serialize)]
+struct AlertLogEntry<'a> {
+    #[serde(flatten)]
+    payload: &'a AlertPayload,
+    destination_index: usize,
+    format: &'a str,
+    delivered: bool,
+    error: Option<String>,
+}
+
+impl AlertLog {
+    fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into(), lock: Arc::new(Mutex::new(())) }
+    }
+
+    fn append(&self, payload: &AlertPayload, destination_index: usize, format: &str, result: &Result<DeliveryResult>) {
+        let Ok(_guard) = self.lock.lock() else { return };
+        let entry = AlertLogEntry {
+            payload,
+            destination_index,
+            format,
+            delivered: result.is_ok(),
+            error: result.as_ref().err().map(|error| {
+                let rendered = error.to_string();
+                payload
+                    .effective_webhook_secret
+                    .as_deref()
+                    .filter(|secret| !secret.is_empty())
+                    .map_or(rendered.clone(), |secret| rendered.replace(secret, "[REDACTED]"))
+            }),
+        };
+        let Ok(mut line) = serde_json::to_vec(&entry) else { return };
+        line.push(b'\n');
+        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        if size.saturating_add(line.len() as u64) > ALERT_LOG_MAX_BYTES {
+            let rotated = self.path.with_extension("jsonl.1");
+            let _ = std::fs::rename(&self.path, rotated);
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+            let _ = file.write_all(&line);
+        }
+    }
+}
+
+static ALERT_LOG: OnceLock<Mutex<Option<AlertLog>>> = OnceLock::new();
+
+/// Configure the local JSON-lines alert log. The file is opened per record so
+/// rotation and SIGHUP/reload naturally reopen it without retaining stale file
+/// descriptors.
+pub fn configure_alert_log(path: Option<&str>) {
+    let slot = ALERT_LOG.get_or_init(|| Mutex::new(None));
+    if let Ok(mut current) = slot.lock() {
+        *current = path.filter(|p| !p.trim().is_empty()).map(AlertLog::new);
+    }
+}
+
+pub fn record_alert_delivery(
+    payload: &AlertPayload,
+    destination_index: usize,
+    format: &str,
+    result: &Result<DeliveryResult>,
+) {
+    let Some(slot) = ALERT_LOG.get() else { return };
+    let Ok(current) = slot.lock() else { return };
+    if let Some(log) = current.as_ref() {
+        log.append(payload, destination_index, format, result);
+    }
+}
 
 /// Default `Content-Type` for webhook bodies.
 pub const DEFAULT_CONTENT_TYPE: &str = "application/json";
@@ -194,6 +294,14 @@ fn destination_client_with_reader(
         return Ok(client.clone());
     }
     let mut builder = Client::builder().timeout(Duration::from_secs(15));
+    if let Some(proxy) = &destination.proxy {
+        let mut configured = reqwest::Proxy::all(proxy)
+            .map_err(|e| anyhow!("invalid destination proxy: {}", e))?;
+        if let Some(no_proxy) = &destination.no_proxy {
+            configured = configured.no_proxy(no_proxy);
+        }
+        builder = builder.proxy(configured);
+    }
     if let (Some(cert), Some(key)) = (&destination.client_cert, &destination.client_key) {
         let mut pem = read(cert)?;
         pem.push(b'\n');
@@ -357,6 +465,7 @@ pub async fn send_to_destination_with_client_named(
     payload: &AlertPayload,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
+    throttle_destination(destination).await;
     let destination_label = destination_metric_label(destination, name);
     let span = span!(
         Level::INFO,
@@ -442,6 +551,10 @@ pub async fn send_to_destination_cached_named(
         destination.content_type.as_deref(),
         Some(cache),
     )?;
+    let mut headers = destination.headers.clone();
+    if let Some(key) = &destination.api_key {
+        headers.0.insert("Authorization".to_owned(), format!("GenieKey {}", key));
+    }
     let client = destination_client(client, destination)?;
     deliver(
         &client,
@@ -449,7 +562,7 @@ pub async fn send_to_destination_cached_named(
         rendered.body,
         &rendered.content_type,
         destination.secret.as_deref(),
-        &destination.headers,
+        &headers,
         payload,
         shutdown,
     )
